@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>多视频同步播放（原型）</title>
+    <style>
+        body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans CJK SC", "Microsoft Yahei"; padding: 18px; background:#f6f7fb; color:#111; }
+        header { display:flex; gap:12px; align-items:center; margin-bottom:12px; }
+        .controls { display:flex; gap:8px; align-items:center; }
+        #tracks { display:flex; flex-direction:column; gap:12px; }
+        .track { background: #fff; padding:10px; border-radius:8px; box-shadow:0 1px 3px rgba(0,0,0,.06); display:flex; gap:12px; align-items:center; }
+        .preview { width:360px; height:202px; background:#000; display:flex; align-items:center; justify-content:center; color:#fff; border-radius:6px; overflow:hidden; position:relative; }
+        .meta { flex:1; min-width:360px; }
+        .row { display:flex; gap:8px; align-items:center; margin-bottom:6px; }
+        .tiny { font-size:12px; color:#666; }
+        input[type="range"] { width:220px; }
+        button { padding:8px 10px; border-radius:6px; border: none; background:#2b6cff; color:#fff; cursor:pointer; }
+        button.ghost { background:#ddd; color:#222; }
+        .small { padding:6px 8px; font-size:13px; }
+        pre.note { background:#fff4; padding:8px; border-radius:6px; font-size:12px; color:#333; }
+    </style>
+</head>
+<body>
+
+<header>
+    <div style="flex:1">
+        <h2 style="margin:0 0 6px 0">多视频同步播放器（原型）</h2>
+        <div class="tiny">支持：本地文件 / 直链 mp4 / B 站嵌入 iframe（带 t 起点），所有计算在浏览器端。可全局暂停/播放/同步。</div>
+    </div>
+
+    <div class="controls">
+        <input id="fileInput" type="file" multiple accept="video/*" />
+        <input id="urlInput" placeholder="粘贴视频 URL 或 B 站视频页（bilibili.com）" style="width:360px;padding:8px;border-radius:6px;border:1px solid #ddd" />
+        <button id="addUrlBtn" class="small">添加 URL / B 站</button>
+        <button id="playAll" class="small">全部播放</button>
+        <button id="pauseAll" class="small ghost">全部暂停</button>
+    </div>
+</header>
+
+<section id="tracks"></section>
+
+<template id="trackTpl">
+    <div class="track">
+        <div class="preview"></div>
+        <div class="meta">
+            <div class="row">
+                <strong class="title">未命名</strong>
+                <span class="tiny spacer">|</span>
+                <span class="tiny source">未知来源</span>
+                <button class="small ghost removeBtn" style="margin-left:auto">移除</button>
+            </div>
+
+            <div class="row">
+                起始(s): <input type="number" step="0.1" class="startInput" value="0" style="width:80px" />
+                速度: <input type="number" step="0.1" class="rateInput" value="1" style="width:80px" />
+                <label style="margin-left:8px"><input type="checkbox" class="lockSync" /> 锁定同步</label>
+            </div>
+
+            <div class="row">
+                <button class="playBtn small">播放</button>
+                <button class="pauseBtn small ghost">暂停</button>
+                <button class="seekRef small ghost">对齐到参考时间</button>
+                <div style="margin-left:8px" class="tiny note">当前时间：<span class="curTime">0.0</span>s</div>
+            </div>
+        </div>
+    </div>
+</template>
+
+<script>
+    /*
+    说明：
+    - 支持两种轨道类型：nativeVideo (HTMLVideoElement) 和 iframePlayer (用于 B 站 / YouTube 等)
+    - nativeVideo 能做到最精确的控制（currentTime, playbackRate, play, pause）
+    - iframePlayer：我们使用 B 站的外链 player（player.bilibili.com/player.html 或 mobile player），并且通过 query param t 来设置起始点；另外监听 window.message 以获取播放器事件（B站播放器会 postMessage），对外发送 postMessage 做控制在不同版本播放器上可能不一致（已实现尝试性控制，并做降级）
+    - 全局播放/暂停：对 nativeVideo 直接调用；对 iframe 尝试 postMessage 控制（如果失败，作为降级可以 reload 帧但那会卡）
+    */
+
+    const tracksEl = document.getElementById('tracks');
+    const tpl = document.getElementById('trackTpl').content;
+    const fileInput = document.getElementById('fileInput');
+    const urlInput = document.getElementById('urlInput');
+    const addUrlBtn = document.getElementById('addUrlBtn');
+    const playAllBtn = document.getElementById('playAll');
+    const pauseAllBtn = document.getElementById('pauseAll');
+
+    let tracks = []; // { id, type:'native'|'iframe', el, videoEl|iframeEl, start, rate, locked }
+
+    // helpers
+    function fmt(n){ return (Math.round(n*10)/10).toFixed(1); }
+    function createTrackDOM(){ return document.importNode(tpl, true).querySelector('.track'); }
+
+    function addNativeVideoObject(srcUrl, label){
+        const dom = createTrackDOM();
+        const preview = dom.querySelector('.preview');
+        const title = dom.querySelector('.title');
+        const source = dom.querySelector('.source');
+
+        const video = document.createElement('video');
+        video.src = srcUrl;
+        video.controls = true;
+        video.width = 360;
+        video.height = 202;
+        video.style.display = 'block';
+        video.style.objectFit = 'cover';
+        preview.appendChild(video);
+
+        title.textContent = label || srcUrl.split('/').pop() || '本地视频';
+        source.textContent = '本地 / 直链';
+
+        const startInput = dom.querySelector('.startInput');
+        const rateInput = dom.querySelector('.rateInput');
+        const playBtn = dom.querySelector('.playBtn');
+        const pauseBtn = dom.querySelector('.pauseBtn');
+        const curTime = dom.querySelector('.curTime');
+        const lockSync = dom.querySelector('.lockSync');
+        const removeBtn = dom.querySelector('.removeBtn');
+        const seekRef = dom.querySelector('.seekRef');
+
+        const id = Math.random().toString(36).slice(2,9);
+        const track = { id, type:'native', el:dom, videoEl:video, start:0, rate:1, locked:false };
+        tracks.push(track);
+        tracksEl.appendChild(dom);
+
+        // events
+        startInput.addEventListener('change', ()=> {
+            const s = parseFloat(startInput.value) || 0;
+            track.start = s;
+            try { video.currentTime = s; } catch(e){}
+        });
+        rateInput.addEventListener('change', ()=> {
+            const r = parseFloat(rateInput.value)||1;
+            track.rate = r;
+            video.playbackRate = r;
+        });
+
+        playBtn.addEventListener('click', ()=> {
+            // play from start offset if close to zero
+            if (Math.abs(video.currentTime - track.start) > 0.5) video.currentTime = track.start;
+            video.play();
+        });
+        pauseBtn.addEventListener('click', ()=> video.pause());
+        seekRef.addEventListener('click', ()=> {
+            // sync to global_ref_time (if set)
+            if (window.globalRefTime != null){
+                video.currentTime = window.globalRefTime + (track.start || 0);
+            }
+        });
+        lockSync.addEventListener('change', ()=> track.locked = lockSync.checked);
+        removeBtn.addEventListener('click', ()=> {
+            track.videoEl.pause();
+            tracks = tracks.filter(t=>t.id!==id);
+            dom.remove();
+        });
+
+        // update display
+        video.addEventListener('timeupdate', ()=> {
+            curTime.textContent = fmt(video.currentTime - track.start);
+        });
+
+        // set defaults
+        video.addEventListener('loadedmetadata', ()=> {
+            // ensure start <= duration
+            if (track.start > video.duration) track.start = Math.max(0, video.duration-1);
+        });
+    }
+
+    function addBilibiliIframe(bvidOrUrl, label){
+        // try to parse bvid from url or id
+        let bvid = '';
+        try {
+            const u = new URL(bvidOrUrl);
+            if (u.hostname.includes('bilibili.com')){
+                // try query or pathname
+                if (u.searchParams.has('bvid')) bvid = u.searchParams.get('bvid');
+                // pathname like /video/BV1xxx
+                const m = u.pathname.match(/(BV[0-9A-Za-z]+)/);
+                if (m) bvid = m[1];
+            } else {
+                bvid = bvidOrUrl; // maybe raw bvid
+            }
+        } catch(e){
+            bvid = bvidOrUrl;
+        }
+        if (!bvid) bvid = bvidOrUrl;
+
+        const dom = createTrackDOM();
+        const preview = dom.querySelector('.preview');
+        const title = dom.querySelector('.title');
+        const source = dom.querySelector('.source');
+
+        // use official player iframe (外链玩家) with t param support
+        const iframe = document.createElement('iframe');
+        iframe.src = `https://player.bilibili.com/player.html?bvid=${encodeURIComponent(bvid)}&autoplay=0&danmaku=0`;
+        iframe.width = 360;
+        iframe.height = 202;
+        iframe.frameBorder = 0;
+        iframe.allow = "autoplay; encrypted-media";
+        iframe.style.border = 'none';
+        preview.appendChild(iframe);
+
+        title.textContent = label || bvid;
+        source.textContent = 'Bilibili iframe';
+
+        const startInput = dom.querySelector('.startInput');
+        const rateInput = dom.querySelector('.rateInput');
+        const playBtn = dom.querySelector('.playBtn');
+        const pauseBtn = dom.querySelector('.pauseBtn');
+        const curTime = dom.querySelector('.curTime');
+        const lockSync = dom.querySelector('.lockSync');
+        const removeBtn = dom.querySelector('.removeBtn');
+        const seekRef = dom.querySelector('.seekRef');
+
+        const id = Math.random().toString(36).slice(2,9);
+        const track = { id, type:'iframe', el:dom, iframeEl:iframe, start:0, rate:1, locked:false, bvid };
+        tracks.push(track);
+        tracksEl.appendChild(dom);
+
+        // functions to postMessage (best-effort)
+        function postAction(action, payload={}){
+            // B 站 iframe 接收的消息协议并不完全公开；这里做尝试性发送（有些版本支持 playerOperation-xxx 的事件）
+            try {
+                iframe.contentWindow.postMessage(Object.assign({type:'playerOperation', action}, payload), '*');
+            } catch(e){}
+        }
+
+        startInput.addEventListener('change', ()=> {
+            const s = parseFloat(startInput.value) || 0;
+            track.start = s;
+            // best-effort: reload with t param to set start time (this causes reload)
+            const base = `https://player.bilibili.com/player.html?bvid=${encodeURIComponent(bvid)}&autoplay=0&danmaku=0&t=${Math.max(0,Math.floor(s))}`;
+            iframe.src = base;
+        });
+
+        rateInput.addEventListener('change', ()=> {
+            const r = parseFloat(rateInput.value)||1;
+            track.rate = r;
+            // many embedded players don't accept playbackRate via postMessage; try best-effort
+            postAction('setPlaybackRate', {rate:r});
+        });
+
+        playBtn.addEventListener('click', ()=> {
+            // try to post play
+            postAction('play');
+            // fallback: set autoplay=1 by reloading (not ideal)
+            // iframe.src = iframe.src.replace(/autoplay=\d/, 'autoplay=1');
+        });
+        pauseBtn.addEventListener('click', ()=> {
+            postAction('pause');
+        });
+        seekRef.addEventListener('click', ()=> {
+            if (window.globalRefTime != null){
+                const target = window.globalRefTime + (track.start||0);
+                postAction('seek', {offset: Math.max(0, Math.floor(target*1000))}); // some players expect ms
+                // fallback: reload with t:
+                // iframe.src = `https://player.bilibili.com/player.html?bvid=${encodeURIComponent(bvid)}&autoplay=1&danmaku=0&t=${Math.floor(target)}`;
+            }
+        });
+        lockSync.addEventListener('change', ()=> track.locked = lockSync.checked);
+        removeBtn.addEventListener('click', ()=> {
+            tracks = tracks.filter(t=>t.id!==id);
+            dom.remove();
+        });
+
+        // listen for postMessage events from player (playerOperation- 开头)
+        function onMessage(e){
+            try{
+                // basic filter: origin contains bilibili.com OR source is iframe's contentWindow
+                if (e.source !== iframe.contentWindow) return;
+                const data = e.data;
+                // some B 站播放器会以字符串发送 'playerOperation-xxx'
+                // we just show raw data into current time if possible
+                // example heuristics:
+                if (typeof data === 'string' && data.indexOf('playerOperation-')===0){
+                    curTime.textContent = '(iframe event)';
+                } else if (data && data.playProgress){
+                    // hypothetical
+                    curTime.textContent = fmt((data.playProgress.playTime || 0)/1000);
+                }
+            }catch(e){}
+        }
+        window.addEventListener('message', onMessage);
+    }
+
+    fileInput.addEventListener('change', (e)=>{
+        for (let f of e.target.files){
+            const url = URL.createObjectURL(f);
+            addNativeVideoObject(url, f.name);
+        }
+    });
+
+    addUrlBtn.addEventListener('click', ()=>{
+        const v = urlInput.value.trim();
+        if (!v) return alert('请粘贴 URL 或 B 站页面地址 / bvid');
+        // basic detect
+        if (v.includes('bilibili.com') || v.startsWith('BV') || v.startsWith('bv') ){
+            addBilibiliIframe(v, v);
+        } else {
+            // assume direct video url (mp4/webm)
+            addNativeVideoObject(v, v);
+        }
+        urlInput.value='';
+    });
+
+    // global controls
+    playAllBtn.addEventListener('click', ()=>{
+        window.globalRefTime = 0; // optional: pick reference
+        tr
